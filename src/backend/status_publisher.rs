@@ -275,7 +275,7 @@ fn try_prepare_direct_mp4_segment(
         return Ok(None);
     };
     let part_path = work_dir.join("part_000.mp4");
-    std::fs::copy(source, &part_path)
+    super::worker::write_index_first(source, &part_path)
         .map_err(|error| format!("Could not stage status MP4 clip: {error}"))?;
     let thumbnail = match poster.picture {
         Some(rgb) => build_thumbnail_jpeg(&image::DynamicImage::ImageRgb8(rgb))?,

@@ -18129,6 +18129,37 @@ async fn prepare_audio_from_path(
     })
 }
 
+/// Copies an MP4 with its index first, as phones need.
+pub(super) fn write_index_first(source: &Path, target: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(source).map_err(|error| format!("{}: {error}", source.display()))?;
+    std::fs::write(target, mp4_index::index_first(bytes))
+        .map_err(|error| format!("{}: {error}", target.display()))
+}
+
+fn index_first_copy(source: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let in_dir = |error: io::Error| format!("{}: {error}", dir.display());
+    std::fs::create_dir_all(dir).map_err(in_dir)?;
+    let copy = tempfile::Builder::new()
+        .prefix("index-first-")
+        .suffix(".mp4")
+        .tempfile_in(dir)
+        .map_err(in_dir)?
+        .into_temp_path();
+    write_index_first(source, &copy)?;
+    copy.keep().map_err(|error| error.to_string())
+}
+
+/// The indexed copy to upload, or the file itself if that cannot be written.
+fn video_to_upload(source: PathBuf, dir: &Path) -> (PathBuf, bool) {
+    match index_first_copy(&source, dir) {
+        Ok(copy) => (copy, true),
+        Err(_) => {
+            log::warn!("could not move a video's index first; sending it as it is");
+            (source, false)
+        }
+    }
+}
+
 /// Prepares a video from disk using streaming poster extraction (`poster_file`),
 /// optional FFmpeg transcoding per [`VideoSendMode`], and streaming upload.
 #[allow(clippy::too_many_arguments)]
@@ -18194,7 +18225,13 @@ async fn prepare_video_from_path(
             }
         }
     } else {
-        (path.to_path_buf(), size, false)
+        let source = path.to_path_buf();
+        let dir = transcode_dir.to_path_buf();
+        let (send_path, temporary) =
+            tokio::task::spawn_blocking(move || video_to_upload(source, &dir))
+                .await
+                .map_err(|error| error.to_string())?;
+        (send_path, size, temporary)
     };
 
     if uploading.is_some_and(Uploading::cancelled) {
@@ -20212,6 +20249,63 @@ mod tests {
         for document in ["take.wav", "album.flac", "loop.aiff", "old.wma", "x.weba"] {
             assert_eq!(sent_as(document), None, "{document}");
         }
+    }
+
+    /// The same MP4 with its index moved to the end.
+    fn index_last(video: &[u8]) -> Vec<u8> {
+        let word = |at: usize| u32::from_be_bytes(video[at..at + 4].try_into().unwrap()) as usize;
+        let start = word(0);
+        assert_eq!(&video[start + 4..start + 8], b"moov", "index first");
+        let length = word(start);
+        let mut made = video.to_vec();
+        for at in (start..start + length).filter(|at| video[*at..].starts_with(b"stco")) {
+            for entry in (0..word(at + 8)).map(|entry| at + 12 + entry * 4) {
+                let offset = (word(entry) - length) as u32;
+                made[entry..entry + 4].copy_from_slice(&offset.to_be_bytes());
+            }
+        }
+        made[start..].rotate_left(length);
+        assert!(made != video);
+        made
+    }
+
+    #[test]
+    fn an_attached_mp4_is_sent_as_a_copy_with_its_index_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("clip.mp4");
+        let recorded = index_last(crate::demo::stock::VIDEO);
+        std::fs::write(&source, &recorded).unwrap();
+
+        let (copy, temporary) =
+            video_to_upload(source.clone(), &directory.path().join("transcode"));
+        assert!(temporary);
+        assert!(std::fs::read(copy).unwrap() == crate::demo::stock::VIDEO);
+        assert!(std::fs::read(&source).unwrap() == recorded);
+
+        // No copy can be written where a file stands in for the folder.
+        let blocked = directory.path().join("blocked");
+        std::fs::write(&blocked, b"").unwrap();
+        assert_eq!(video_to_upload(source.clone(), &blocked), (source, false));
+    }
+
+    #[test]
+    fn a_short_status_video_is_staged_with_its_index_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("clip.mp4");
+        std::fs::write(&source, index_last(crate::demo::stock::VIDEO)).unwrap();
+
+        let clips = crate::backend::status_publisher::prepare_status_video_segments(
+            &source,
+            crate::backend::status_publisher::StatusMediaOptions {
+                hd: true,
+                segment_secs: 30,
+            },
+            &directory.path().join("work"),
+        )
+        .unwrap();
+
+        assert_eq!(clips.len(), 1);
+        assert!(std::fs::read(&clips[0].path).unwrap() == crate::demo::stock::VIDEO);
     }
 
     #[test]
