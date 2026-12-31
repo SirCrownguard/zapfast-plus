@@ -1030,19 +1030,21 @@ fn raise_window(frame: &eframe::Frame) -> bool {
     }
 }
 
-/// Gives a visible window back the keyboard focus it lost while opening.
+/// Gives a visible window back any focus it lost while opening.
 #[cfg(target_os = "windows")]
 fn restore_focus(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-    let visible = frame
-        .winit_window()
-        .is_some_and(|window| window.is_visible() == Some(true));
-    if visible
+    if let Some(window) = frame.winit_window()
+        && window.is_visible() == Some(true)
         && let Ok(handle) = frame.window_handle()
         && let RawWindowHandle::Win32(handle) = handle.as_raw()
     {
         windows_input::restore_focus(handle.hwnd.get());
+        // SAFETY: only reads which window is in front.
+        let front = unsafe { GetForegroundWindow() };
+        windows_input::restore_active(handle.hwnd.get(), front.0 as isize, window.has_focus());
     }
 }
 

@@ -1,7 +1,12 @@
-//! Restore the Windows layout's text for Ctrl+Alt+Q, and the keyboard focus a
-//! window loses while it opens.
+//! Restore the Windows layout's text for Ctrl+Alt+Q, and the focus a window
+//! loses while it opens.
 
 use egui::{Event, Key, RawInput};
+#[cfg(windows)]
+use windows::Win32::{
+    Foundation::{HWND, WPARAM},
+    UI::WindowsAndMessaging::{SendMessageW, WM_NCACTIVATE},
+};
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, SetFocus,
@@ -28,6 +33,24 @@ pub(super) fn restore_focus(window: isize) {
     unsafe {
         if !window.is_null() && GetActiveWindow() == window && GetFocus().is_null() {
             SetFocus(window);
+        }
+    }
+}
+
+/// Tells `window` again that it is active when it is the `foreground` window
+/// and has the keyboard focus, but the app does not have it as focused.
+///
+/// Windows activates a window opened behind other apps as inactive, and winit
+/// keeps that after the window comes to the front: no caret, and nothing is
+/// marked read.
+#[cfg(windows)]
+pub(super) fn restore_active(window: isize, foreground: isize, app_focused: bool) {
+    let handle = window as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: this reads this thread's own focus and messages its own window.
+    unsafe {
+        if !app_focused && window == foreground && GetFocus() == handle {
+            log::info!("the window in front was inactive to the app; activating it");
+            SendMessageW(HWND(handle), WM_NCACTIVATE, Some(WPARAM(1)), None);
         }
     }
 }
@@ -122,6 +145,83 @@ mod tests {
 
             restore_focus(window.0 as isize);
             assert_eq!(GetFocus(), window.0);
+
+            DestroyWindow(window).unwrap();
+        }
+    }
+
+    /// Keeps what the window was last told, as the window library does.
+    #[cfg(windows)]
+    unsafe extern "system" fn record(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
+        _: usize,
+        active: usize,
+    ) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: `active` outlives the window, on the same thread.
+        unsafe {
+            if message == WM_NCACTIVATE {
+                (*(active as *const std::cell::Cell<bool>)).set(wparam.0 != 0);
+            }
+            windows::Win32::UI::Shell::DefSubclassProc(window, message, wparam, lparam)
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_window_in_front_that_the_app_thinks_inactive_is_told_again() {
+        use windows::Win32::UI::Shell::SetWindowSubclass;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SW_SHOW, ShowWindow, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        let active = std::cell::Cell::new(false);
+        // SAFETY: the window is created, used and destroyed on this thread, and
+        // `active` outlives it. A layered window without attributes is never drawn.
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_LAYERED,
+                w!("STATIC"),
+                w!("activation test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let state = &raw const active as usize;
+            assert!(SetWindowSubclass(window, Some(record), 1, state).as_bool());
+            let handle = window.0 as isize;
+            let _ = ShowWindow(window, SW_SHOW);
+            SetFocus(window.0);
+            // As Windows activates a window opened behind other apps.
+            SendMessageW(window, WM_NCACTIVATE, Some(WPARAM(0)), None);
+
+            // Not while another window is in front.
+            restore_active(handle, 0, false);
+            assert!(!active.get());
+
+            // Nor while the app already has it as focused.
+            restore_active(handle, handle, true);
+            assert!(!active.get());
+
+            // Nor without the keyboard.
+            SetFocus(std::ptr::null_mut());
+            restore_active(handle, handle, false);
+            assert!(!active.get());
+
+            SetFocus(window.0);
+            SendMessageW(window, WM_NCACTIVATE, Some(WPARAM(0)), None);
+            restore_active(handle, handle, false);
+            assert!(active.get());
 
             DestroyWindow(window).unwrap();
         }
